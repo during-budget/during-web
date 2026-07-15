@@ -40,6 +40,25 @@ a goal amount where a transaction total belongs. Always translate legacy terms t
 
 ---
 
+## Language and i18n
+
+The app is **English-first**, but **multi-language is a live possibility** (this was originally a Korean
+app; Korean may return). Build the seam now, do not hardcode.
+
+- **All UI text goes through i18n** (message key → value), with English (`en`) values for now. No
+  user-facing string is hardcoded in a component. Adding a language later = adding one translation file.
+- **Category names are DATA, not i18n.** A `category` row always stores a real string (e.g. `"Food"`),
+  never an i18n key, because the user can rename it and a renamed category is user-owned data, not a
+  translation. Do not branch on "is this a key or a value" when reading category names; it is always a value.
+- **Seeds use i18n only at seed time.** The default category names live as i18n messages
+  (`category.seed.food = "Food"`, etc.). When an account is created, copy the **current UI language's**
+  value into the `category` table as a plain string. i18n is the factory that stamps the initial value; it
+  does not own the stored name. (This is a specific case of rule 10: store the resulting data, reference i18n only to produce it.)
+- Result: switching UI language changes chrome and future seeds, but never rewrites categories a user
+  already has. English-only today costs nothing extra later.
+
+---
+
 ## Non-negotiable architectural rules
 
 These encode decisions already made. Do not relitigate them in code without asking.
@@ -68,15 +87,55 @@ physically deleted; they are soft-deleted via `archivedAt`. The same philosophy 
 possibly transactions later): if it has history attached, archive it, do not DELETE it. Physical deletion
 is not the default anywhere.
 
+**Transactions are the exception, and here is why:** the archive obligation applies to entities that
+**own history beneath them** (a category or account, whose deletion would orphan attached transactions). A
+transaction is a **leaf** — it owns no child history, and its only relationship (the planned↔actual link)
+is handled by the unlink-survivor rule. So in phase 1 a transaction is **hard-deleted + unlinked**, with
+no `archivedAt`. This is consistent with the rule, not an exception smuggled past it. Keep deletion
+guarded at the UI layer (it is irreversible); revisit if transaction restore is ever wanted.
+
 ### 5. Budget rules are immutable. Version, never UPDATE.
 When a rule's period, anchor, or goal changes, set `effectiveTo` on the current version and INSERT a new
 version row with a new `effectiveFrom`. Never mutate an existing `budgetRule` row's period/anchor. This
 keeps past cycle boundaries from shifting retroactively. A rule UPDATE-ed in place is a bug, even if tests pass.
+**A version change never takes effect mid-cycle:** the new version's `effectiveFrom` is aligned to the
+next cycle boundary (UI: "applies from the next cycle"). Immediate mid-cycle switching is not supported,
+which is what lets rule 6 guarantee exactly one valid version per date. For a **goal-only** change,
+boundaries stay fixed and no partial cycle exists. For an **anchor change** (e.g. day 1 → day 25), the
+new strategy's boundaries move, so the seam produces exactly one clamped partial **transition cycle**
+(see rule 6's clamping invariant); that is expected and correct, not a bug.
 
 ### 6. One function owns all cycle-boundary logic.
 `getCycleForDate(rules, date)` is the single source of truth for "which cycle does this date belong to,
 and where are its edges." It returns `{ cycleKey, start, end, ruleId }`. No component, query, or helper
 computes date boundaries on its own. Convention: **start inclusive, end exclusive.** Document once, never vary.
+
+Three settled invariants for this function and its neighbors:
+- **`cycleKey` must be stable across rule versions, and is period-agnostic.** It is **always the cycle's
+  start date in `YYYY-MM-DD`**, for every `boundaryStrategy` (monthly, and later biweekly / nthWeekday /
+  payday). Do NOT use `YYYY-MM`: that only works while one cycle equals one month and breaks for biweekly
+  (a month holds 2–3 cycles). Do NOT use per-period key formats either; mixed formats force branching and
+  break override continuity when a rule switches period. A start-date key is stable across rule versions (a
+  date, not an anchor-relative index), so `cycleOverride` keyed by `(accountId, cycleKey)` survives a
+  version change. The key is a machine identifier, never a display value: render "January 2026" / "Week 4"
+  from the `start`/`end` that `getCycleForDate` returns, not from the key. `cycleKey` is derived from the
+  cycle's `start`; the two must never diverge.
+- **Exactly one rule version is valid for any date, and every date belongs to exactly one
+  non-overlapping cycle.** `getCycleForDate` selects the version whose `effectiveFrom`/`effectiveTo`
+  contains the date, then **clamps the cycle's bounds to that version's validity window.** Goal-only
+  changes keep boundaries fixed, so nothing clamps. An anchor change moves boundaries; without clamping
+  the new strategy would claim dates inside the old version's territory (double-counting them in
+  date-range queries). Clamping yields one explicit partial **transition cycle** at the seam, flagged
+  `isTransition` on `Cycle` (a UI seam only — a transition cycle is otherwise a normal cycle: rule-default
+  goals apply, overrides attach by its clamped `cycleKey`). Decided 2026-07; tested against the
+  day-1 → day-25 case.
+- **Weeks are calendar-aligned, from a single source.** `splitCycleIntoWeeks(cycleStart, cycleEnd,
+  weekStartsOn)` returns `{ weekIndex, start, end }[]` (each slice clamped to the cycle's `[start, end)`),
+  built by pure date arithmetic. Week start day is a setting, **default Sunday** (confirmed from legacy).
+  The same array is the source for BOTH the week count (its length) and any date→week mapping (a lookup),
+  so they can never desync. **Never use year-of-week numbers** (`dayjs().week()`) — the legacy code did,
+  and it breaks across the Dec→Jan boundary and disagrees with its own date→week mapping. First/last weeks
+  may be partial; keep them. See `_docs/domain-reference.md` §3e for the two legacy bugs this avoids.
 
 ### 7. Boundary method is a strategy, closed for modification, open for extension.
 `boundaryStrategy` drives how edges are computed. Today only `{ type: 'dayOfMonth', day: N }` is
@@ -135,6 +194,13 @@ The template holds no transactions, so this is safe and needs no merge/remap log
   category contributes its actual spend into `Σ(category goals)`, so untracked spending can push the
   overall remaining negative even though each such category is individually 0. This is intended (the
   "남은 목표 −235,618원" state).
+
+**Ring ratio distinguishes an unset goal from an explicit zero goal:**
+- `goal == null` (no goal set — empty cycle, or an unset fixed goal): `raw = 0, clamped = 0, isOver =
+  false`. Neutral "no goal," not an over state. A fresh cycle with spend but no goal must not flash "over budget."
+- `goal == 0` (explicitly zero): `raw = 0, clamped = 0, isOver = spend > 0`.
+- Otherwise: `raw = spend / goal`, `clamped = min(raw, 1)`, `isOver = raw > 1`.
+- (tracksActual categories never hit the null/0 branch — their goal always equals actual.)
 
 **Archiving (soft delete):**
 - Categories are archived via `archivedAt`, never hard-deleted. **UI says "삭제"; code says archive.** Do

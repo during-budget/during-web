@@ -43,6 +43,7 @@ describe('getCycleForDate — dayOfMonth', () => {
       start: '2026-07-01',
       end: '2026-08-01',
       ruleId: 'r1',
+      isTransition: false,
     });
   });
 
@@ -110,12 +111,14 @@ describe('getCycleForDate — rule version transition', () => {
       start: '2025-12-01',
       end: '2026-01-01',
       ruleId: 'v1',
+      isTransition: false, // goal-only change: boundaries fixed, nothing clamps
     });
     expect(after).toEqual({
       cycleKey: '2026-01-01',
       start: '2026-01-01',
       end: '2026-02-01',
       ruleId: 'v2',
+      isTransition: false,
     });
     // No gap, no overlap: the old version's last cycle ends exactly where the
     // new version's first cycle starts.
@@ -138,6 +141,101 @@ describe('getCycleForDate — rule version transition', () => {
   it('throws on overlapping versions (corrupt rule data)', () => {
     const overlapping = [rule('v1', 1, '2025-01-01', null), rule('v2', 25, '2025-06-01', null)];
     expect(() => getCycleForDate(overlapping, '2025-07-10')).toThrow(/overlap/);
+  });
+});
+
+describe('getCycleForDate — anchor change clamps to a transition cycle', () => {
+  // The regression this guards: day-1 → day-25 anchor change effective at a
+  // day-1 boundary (2026-01-01). Unclamped, v2's day-25 arithmetic would claim
+  // a cycle starting 2025-12-25 — inside v1's territory — double-counting
+  // Dec 25–31 in any date-range query.
+  const versions = [rule('v1', 1, '2025-01-01', '2026-01-01'), rule('v2', 25, '2026-01-01')];
+
+  it('produces the partial transition cycle, clamped to the version window', () => {
+    const transition = getCycleForDate(versions, '2026-01-10');
+    expect(transition).toEqual({
+      cycleKey: '2026-01-01', // the CLAMPED start — overrides attach here like any cycle
+      start: '2026-01-01',
+      end: '2026-01-25',
+      ruleId: 'v2',
+      isTransition: true,
+    });
+  });
+
+  it('previously-overlapping dates (Dec 25–31) fall in exactly one cycle: v1 December', () => {
+    for (let d = '2025-12-25'; d < '2026-01-01'; d = addDays(d, 1)) {
+      expect(getCycleForDate(versions, d)).toMatchObject({
+        ruleId: 'v1',
+        cycleKey: '2025-12-01',
+        start: '2025-12-01',
+        end: '2026-01-01',
+        isTransition: false,
+      });
+    }
+  });
+
+  it('normal cycles resume after the transition, unclamped', () => {
+    expect(getCycleForDate(versions, '2026-01-25')).toEqual({
+      cycleKey: '2026-01-25',
+      start: '2026-01-25',
+      end: '2026-02-25',
+      ruleId: 'v2',
+      isTransition: false,
+    });
+  });
+
+  it('no date is double-counted across the transition: cycles partition the timeline', () => {
+    // Sweep every day across the seam; group by cycleKey.
+    const byKey = new Map<string, { cycle: ReturnType<typeof getCycleForDate>; dates: string[] }>();
+    for (let d = '2025-11-01'; d < '2026-03-25'; d = addDays(d, 1)) {
+      const cycle = getCycleForDate(versions, d);
+      expect(cycle.cycleKey).toBe(cycle.start); // key contract holds when clamped too
+      const entry = byKey.get(cycle.cycleKey) ?? { cycle, dates: [] };
+      expect(entry.cycle).toEqual(cycle); // every date in a cycle sees identical bounds
+      entry.dates.push(d);
+      byKey.set(cycle.cycleKey, entry);
+    }
+
+    const cycles = [...byKey.values()].sort((a, b) => (a.cycle.start < b.cycle.start ? -1 : 1));
+    for (const [i, { cycle, dates }] of cycles.entries()) {
+      // A date maps to cycle C iff it lies in C's [start, end): a date-range
+      // query for C picks up exactly the dates that mapped to C — no
+      // double-counting, no orphans.
+      const span: string[] = [];
+      for (let d = cycle.start; d < cycle.end; d = addDays(d, 1)) span.push(d);
+      expect(dates).toEqual(span);
+      // Contiguous seams: no gap, no overlap between adjacent cycles.
+      if (i > 0) expect(cycle.start).toBe(cycles[i - 1].cycle.end);
+    }
+    // The expected sequence around the seam, including the Jan 1–24 transition cycle.
+    expect(cycles.map((c) => `${c.cycle.start}..${c.cycle.end}`)).toEqual([
+      '2025-11-01..2025-12-01',
+      '2025-12-01..2026-01-01',
+      '2026-01-01..2026-01-25', // transition
+      '2026-01-25..2026-02-25',
+      '2026-02-25..2026-03-25',
+    ]);
+    expect(cycles.map((c) => c.cycle.isTransition)).toEqual([false, false, true, false, false]);
+  });
+
+  it('also clamps the closed side: a version ending mid-cycle yields a shortened last cycle', () => {
+    // Switch scheduled at a v2 anchor (2025-12-25) instead: v1's December
+    // cycle is cut short at its effectiveTo.
+    const alt = [rule('v1', 1, '2025-01-01', '2025-12-25'), rule('v2', 25, '2025-12-25')];
+    expect(getCycleForDate(alt, '2025-12-20')).toEqual({
+      cycleKey: '2025-12-01',
+      start: '2025-12-01',
+      end: '2025-12-25', // clamped at effectiveTo
+      ruleId: 'v1',
+      isTransition: true,
+    });
+    expect(getCycleForDate(alt, '2025-12-25')).toEqual({
+      cycleKey: '2025-12-25',
+      start: '2025-12-25',
+      end: '2026-01-25',
+      ruleId: 'v2',
+      isTransition: false,
+    });
   });
 });
 

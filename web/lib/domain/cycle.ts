@@ -8,10 +8,19 @@
  * Conventions:
  * - start inclusive, end exclusive: a cycle covers `[start, end)`.
  * - cycleKey CONTRACT: always the cycle's start date in `YYYY-MM-DD`, for
- *   every boundary strategy. It is derived from `start` and the two must
- *   never diverge. Period-agnostic and stable across rule versions, which is
- *   what lets cycleOverride stay keyed by (accountId, cycleKey). It is a
- *   machine identifier — render display labels from start/end, never from it.
+ *   every boundary strategy. It is derived from `start` (the clamped start,
+ *   for a transition cycle) and the two must never diverge. Period-agnostic
+ *   and stable across rule versions, which is what lets cycleOverride stay
+ *   keyed by (accountId, cycleKey). It is a machine identifier — render
+ *   display labels from start/end, never from it.
+ * - CLAMPING: a cycle's bounds are clamped to its rule version's validity
+ *   window `[effectiveFrom, effectiveTo)`. Goal-only version changes keep
+ *   boundaries fixed so nothing clamps; an ANCHOR change moves boundaries,
+ *   and clamping is what preserves the core invariant — every date belongs
+ *   to exactly one non-overlapping cycle. The clamp produces one explicit
+ *   partial "transition cycle" at the seam (flagged `isTransition`), which
+ *   is otherwise a normal cycle: rule-default goals apply, and overrides
+ *   attach by its (clamped) cycleKey like any other.
  */
 
 import {
@@ -46,6 +55,12 @@ export interface Cycle {
   start: ISODate; // inclusive
   end: ISODate; // exclusive
   ruleId: string;
+  /**
+   * True when the bounds were clamped to the rule version's validity window —
+   * i.e. this is the shortened transition cycle produced by an anchor change.
+   * UI seam for "this cycle is short due to a rule change."
+   */
+  isTransition: boolean;
 }
 
 /**
@@ -86,8 +101,17 @@ export function getCycleForDate(rules: RuleVersion[], date: ISODate): Cycle {
 
   switch (rule.strategy.type) {
     case 'dayOfMonth': {
-      const { start, end } = dayOfMonthBounds(rule.strategy.day, date);
-      return { cycleKey: start, start, end, ruleId: rule.ruleId };
+      const raw = dayOfMonthBounds(rule.strategy.day, date);
+      // Clamp to the version's validity window (see CLAMPING in the header).
+      const start = raw.start < rule.effectiveFrom ? rule.effectiveFrom : raw.start;
+      const end = rule.effectiveTo !== null && rule.effectiveTo < raw.end ? rule.effectiveTo : raw.end;
+      return {
+        cycleKey: start,
+        start,
+        end,
+        ruleId: rule.ruleId,
+        isTransition: start !== raw.start || end !== raw.end,
+      };
     }
     case 'biweekly':
     case 'nthWeekday':
