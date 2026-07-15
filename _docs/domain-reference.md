@@ -45,41 +45,46 @@ structural decision with no legacy precedent — do not look for account facts h
 These are the categories seeded for a brand-new user. In the new app this is the `categoryTemplate`
 blueprint, copied into an account's `category` set on account creation.
 
-Each category has a **name (Korean)**, an **emoji**, and a **type** (expense or income).
+Each category has a **name**, an **emoji**, and a **type** (expense or income). **New-app seed names are
+English** (the app is English-first with i18n; see `CLAUDE.md`). The original Korean names are kept in
+parentheses as the legacy origin, not as stored values.
 
-### Expense categories (지출)
+### Expense categories
 
-| Order | Name (KR)  | Emoji | Type    |
-| ----- | ---------- | ----- | ------- |
-| 1     | 식비       | 🍚    | expense |
-| 2     | 교통비     | 🚉    | expense |
-| 3     | 생활       | 🛒    | expense |
-| 4     | 쇼핑       | 🛍️    | expense |
-| 5     | 문화/여가  | 🎬    | expense |
-| 6     | 주거/통신  | 🏠    | expense |
-| 7     | 의료/건강  | 🏥    | expense |
-| 8     | 경조사     | 💌    | expense |
+| Order | Seed name (en) | (Legacy KR) | Emoji | Type    |
+| ----- | -------------- | ----------- | ----- | ------- |
+| 1     | Food           | 식비        | 🍚    | expense |
+| 2     | Transport      | 교통비      | 🚉    | expense |
+| 3     | Living         | 생활        | 🛒    | expense |
+| 4     | Shopping       | 쇼핑        | 🛍️    | expense |
+| 5     | Culture/Leisure| 문화/여가   | 🎬    | expense |
+| 6     | Housing/Utilities | 주거/통신| 🏠    | expense |
+| 7     | Medical/Health | 의료/건강   | 🏥    | expense |
+| 8     | Events         | 경조사      | 💌    | expense |
 
-### Income categories (수입)
+### Income categories
 
-| Order | Name (KR) | Emoji | Type   |
-| ----- | --------- | ----- | ------ |
-| 1     | 월급      | 💰    | income |
-| 2     | 용돈      | 💵    | income |
-| 3     | 이자      | 🏦    | income |
-| 4     | 혜택      | 👍    | income |
-| 5     | 중고      | 🥕    | income |
+| Order | Seed name (en) | (Legacy KR) | Emoji | Type   |
+| ----- | -------------- | ----------- | ----- | ------ |
+| 1     | Salary         | 월급        | 💰    | income |
+| 2     | Allowance      | 용돈        | 💵    | income |
+| 3     | Interest       | 이자        | 🏦    | income |
+| 4     | Benefits       | 혜택        | 👍    | income |
+| 5     | Secondhand     | 중고        | ♻️    | income |
 
-### The two "기타" (Etc / fallback) categories — special
+> **Emoji change from legacy:** 중고/Secondhand used 🥕 in legacy (a reference to the Korean app 당근마켓),
+> which carries no meaning in English. Changed to ♻️ for the English-first app.
+
+### The two "Etc" (fallback) categories — special
 
 The seed list ends with exactly two special **default fallback categories**, always present, one per side:
 
-| Name (KR) | Emoji | Type    | Role                                    |
-| --------- | ----- | ------- | --------------------------------------- |
-| 기타      | 💸    | expense | Default expense bucket (`isDefault`)    |
-| 기타      | 💵    | income  | Default income bucket (`isDefault`)     |
+| Seed name (en) | (Legacy KR) | Emoji | Type    | Role                                 |
+| -------------- | ----------- | ----- | ------- | ------------------------------------ |
+| Etc            | 기타        | 💸    | expense | Default expense bucket (`isDefault`) |
+| Etc            | 기타        | 💵    | income  | Default income bucket (`isDefault`)  |
 
-Rules the legacy code enforces about these two "기타" categories:
+Rules the legacy code enforces about these two "Etc" (기타) categories:
 
 - They are **always the last two entries**, in order: default-expense second-to-last, default-income last.
   Lookups literally rely on position (`length - 2`, `length - 1`). *(New app should identify them by an
@@ -87,7 +92,7 @@ Rules the legacy code enforces about these two "기타" categories:
 - They **cannot be deleted or renamed away**; every category-editing path re-appends them at the end.
 - Their goal is **always auto (tracksActual)** — never a manually fixed goal. See §3b. `[RESOLVED]`
 - They are the **fallback destination**: in legacy, deleting a normal category re-pointed that category's
-  transactions to the same-side 기타. (New app diverges — it **archives** instead of deleting; see §3f and `CLAUDE.md`.)
+  transactions to the same-side Etc. (New app diverges — it **archives** instead of deleting; see §3f and `CLAUDE.md`.)
 
 > **Latent legacy bug, for awareness:** the seed array had a stray extra comma creating a sparse hole
 > between the income and default groups. The **intent** is unambiguous — expense list, then income list,
@@ -225,6 +230,31 @@ There are **two different "remaining" calculations** and they behave differently
 - All date math was **timezone-aware**, using the user's timezone setting or defaulting to **`Asia/Seoul`**.
   Cycle boundaries depend on the user's local day. (`CLAUDE.md`: decide timezone handling once, centrally.)
 
+#### Weekly split (for the weekly bar chart) `[CONFIRMED from legacy util/date.ts]`
+
+- **Calendar-aligned weeks, week starts on Sunday.** Legacy used dayjs `startOf('week')` with default
+  locale (Sunday). Matches the Sun–Sat day grid in the screenshots. (New app: make week-start-day a
+  setting, default Sunday.)
+- Week index for a date = whole-week difference between that date and the **cycle start floored to its
+  Sunday** (`dayjs(date).diff(dayjs(cycleStart).startOf('week'), 'week')`). So a cycle starting mid-week
+  yields a **partial first week** (and possibly a partial last week), which is the intended behavior.
+- Empty days inside a partial week render as zero (the daily-amount object only holds in-range dates).
+- Labels: 첫째주 / 둘째주 / 셋째주 / 넷째주 / 다섯째주 (max five slices for a month).
+
+> **⚠️ Two legacy bugs here — do NOT reproduce them.** The new `splitCycleIntoWeeks` must avoid both:
+> 1. **Year-boundary break.** Legacy computed week *count* as `dayjs(end).week() - dayjs(start).week() + 1`
+>    using the **year-of-week number** (1–53), which resets each year. A cycle spanning Dec→Jan gives e.g.
+>    `1 - 52 + 1 = -51` — a negative/garbage week count. (Legacy's own TODO comments hint at this unease.)
+> 2. **Two inconsistent week countings.** The week *count* (`getWeekNumbers`, based on `.week()`) and the
+>    date→week *mapping* (`getWeekIdx`, based on `diff('week')`) were computed by **different methods** that
+>    can disagree at boundaries, so a date can map to a week index the label array doesn't have (lost/misplaced bars).
+>
+> **New-app rule:** a single function derives BOTH the week slices and the date→week mapping from one
+> source. `splitCycleIntoWeeks(cycleStart, cycleEnd, weekStartsOn)` returns an array of
+> `{ weekIndex, start, end }` (each slice clamped to the cycle's `[start, end)`), built by pure date
+> arithmetic — **never using year-of-week numbers.** Count is the array length; mapping is a lookup in the
+> same array. This makes year/month spans irrelevant and keeps count and mapping impossible to desync.
+
 ### 3f. Category deletion → reassignment (legacy behavior; new app diverges)
 
 - **Legacy:** deleting a normal category **moved its transactions to the same-side 기타 (default)
@@ -254,9 +284,10 @@ Use these concepts consistently (and see §0 for the legacy↔new mapping):
 - **Category** — a spending/earning bucket with a name, emoji, and a **type: expense or income**, plus a
   **goal type: fixed or tracksActual** (§3b). Two layers: userId-global **template** vs account-scoped
   **instance**.
-- **기타 (Etc / default category)** — the always-present fallback bucket, one per side; always tracksActual.
+- **Etc (기타) / default category** — the always-present fallback bucket, one per side; always tracksActual.
 - **Cycle** *(legacy: "budget" / a month)* — one recurring budgeting period with a start (inclusive) and
-  end (exclusive), an overall goal, and per-category goals.
+  end (exclusive), an overall goal, and per-category goals. **Keyed by its start date (`YYYY-MM-DD`),
+  period-agnostic** (not `YYYY-MM`, which would break biweekly); see `CLAUDE.md` rule 6.
 - **Budget rule / template** *(legacy: "basic budget" / 기본 예산)* — the reusable definition a cycle is
   generated from.
 - **Goal / 목표** *(legacy: "planned" / `amountPlanned`)* — the **target** amount, overall and per category.
